@@ -47,6 +47,16 @@ class Book:
             return None
         return 0.5 * (self.best_bid + self.best_ask)
 
+    def trim(self, span):
+        """Drop levels farther than `span` from the touch on each side (bounded memory; replay-deterministic)."""
+        bb, ba = self.best_bid, self.best_ask
+        if bb is not None:
+            for p in [p for p in self.bids if p < bb - span - 1e-9]:
+                del self.bids[p]
+        if ba is not None:
+            for p in [p for p in self.asks if p > ba + span + 1e-9]:
+                del self.asks[p]
+
     def depth_le(self, px):
         return sum(s for p, s in self.asks.items() if p <= px + 1e-9)
 

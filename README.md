@@ -54,7 +54,7 @@ promotion), adapted to a venue where a decision lives for 5 minutes.
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-pytest -q                          # 39 tests
+pytest -q                          # 46 tests
 python scripts/e2e.py --days 15    # ~90 s, synthetic world, no network
 ```
 
@@ -65,7 +65,10 @@ python scripts/e2e.py --days 15    # ~90 s, synthetic world, no network
 python -m pm discover
 
 # 1. record for >= 3 weeks (leave running; reconnects itself). Needs no keys.
-python -m pm record --data data
+#    Prefer `paper --record` (step 3): one process records AND paper-trades, and replaying its recording must reproduce its trades.
+python -m pm record --data data --log feeds.log     # --log also writes warnings to a file you can send me
+python -m pm stats --data data                      # events by kind/source + MB on disk (spot should no longer dominate)
+python -m pm compress --data data                   # gzip older plain recordings (verified before the original is deleted)
 
 # 2. replay (deterministic), then the gates. Each distinct config hash you evaluate raises N.
 python -m pm replay --data data --out runs/a1
@@ -91,14 +94,26 @@ python -m pm payout --out state/live --slug <slug> --amount <usd>   # record a m
 **First live run:** cap ≤ 25 USD, fund the wallet to exactly the cap, watch every order, compare each ledger fill to the
 UI, run `pm reconcile` by hand. Expect surprises in the parts I could not test (below).
 
+## Recording volume (patch 1)
+First real runs produced ~2,000 events/s (~20 GB/day): Binance `bookTicker` pushes hundreds of ticks a second but the engine
+samples spot every 250 ms. `[record]` now has `spot_ms = 250` (≤1 tick per asset/source per 250 ms, at the feed and again in the
+engine, so **old unthrottled recordings are thinned at replay and their results will differ from earlier runs**),
+`book_span = 0.10` (levels farther than 10 ticks from the touch are not stored; the engine trims identically) and `gzip = true`
+(`.jsonl.gz`, appended as gzip members; the reader accepts plain and gz). On a synthetic 200 ticks/s stream: throttle alone → 2 % of the
+bytes, gzip alone → 9 %, both → 0.2 %. Real ratios will differ (real prices compress worse than a random walk); run `pm stats` on your data.
+Other changes: spot sources are shifted onto Coinbase's level by a learned offset (Binance is USDT-quoted), so a stale source no longer
+makes the aggregate jump; WebSocket `max_size` raised from the 1 MiB default (a multi-market book frame can exceed it and close the
+socket with code 1009); non-JSON server text frames are logged once and skipped; reconnects back off and log the exception type;
+a per-minute events/s line is logged. I could not see your actual warning text, so these are hardening for the likely causes, not a confirmed fix.
+
 ## Configuration (`config/fund.toml`)
 `[model]` TWAP window, vol half-life, `vol_mult`, `basis_bps` · `[strategy]` edge/margin, open/close skips, price bounds,
 slippage ticks, Kelly · `[risk]` all limits · `[sim]` bankroll, latency, stress · `[live]` cap, tolerances, URLs, `auto_redeem` ·
-`[demote]` drawdown/loss-streak KILL. The config hash covers `[assets] [model] [strategy] [risk]`.
+`[demote]` drawdown/loss-streak KILL · `[record]` spot throttle, book span, gzip. The config hash covers `[assets] [model] [strategy] [risk]`.
 
 ## What was verified (and what was not)
 
-| Verified here (39 tests + e2e, all synthetic) | Not verified — treat as untrusted |
+| Verified here (46 tests + e2e, all synthetic) | Not verified — treat as untrusted |
 |---|---|
 | TWAP model vs Monte Carlo; fee formula; book walking | **Everything against the real services**: the sandbox cannot reach Polymarket/Coinbase/Binance |
 | Risk check (Hypothesis properties, non-finite inputs) | Gamma/WS/CLOB payload shapes (parsers follow docs I read through a summariser; they raise `SchemaError`, never guess) |

@@ -20,14 +20,35 @@ class CausalityError(RuntimeError):
 
 
 class AssetState:
+    """Aggregated spot proxy. Sources quote different bases (Coinbase USD vs Binance USDT), so each is
+    shifted onto the reference source's level by a running offset; a source dropping out then no longer
+    makes the aggregate jump (which would look like a price move and inflate the vol estimate)."""
+    REF = "cb"
+    OFF_ALPHA = 0.02
+    PAIR_WINDOW_S = 1.0
+
     def __init__(self, mcfg):
-        self.ht, self.hp, self.src = [], [], {}
+        self.ht, self.hp, self.src, self.off = [], [], {}, {}
         self.vol = Vol(mcfg["vol_halflife_s"], mcfg["vol_warmup"])
         self.nsrc = 0
 
+    def _learn_offset(self, t, s):
+        r = self.src.get(self.REF)
+        o = self.src.get(s)
+        if s == self.REF or r is None or o is None or abs(r[0] - o[0]) > self.PAIR_WINDOW_S:
+            return
+        d = r[1] - o[1]
+        prev = self.off.get(s)
+        self.off[s] = d if prev is None else prev + self.OFF_ALPHA * (d - prev)
+
     def update(self, t, src, px, stale):
         self.src[src] = (t, px)
-        fresh = [p for tt, p in self.src.values() if t - tt <= stale]
+        if src == self.REF:
+            for s in list(self.src):
+                self._learn_offset(t, s)
+        else:
+            self._learn_offset(t, src)
+        fresh = [p + self.off.get(s, 0.0) for s, (tt, p) in self.src.items() if t - tt <= stale]
         self.nsrc = len(fresh)
         if not fresh:
             return
@@ -68,6 +89,10 @@ class Engine:
         os.makedirs(out_dir, exist_ok=True)
         self.out = out_dir
         self.ledger = Ledger(os.path.join(out_dir, "ledger.jsonl"))
+        rec = cfg.get("record", {})
+        self.spot_gap = 0.8 * float(rec.get("spot_ms", 0)) / 1000.0     # also thins legacy (unthrottled) recordings
+        self.book_span = float(rec.get("book_span", 0.0))
+        self._last_spot: dict = {}
         self.assets = {a: AssetState(self.mc) for a in cfg["assets"]["list"]}
         self.mkts: dict[str, MarketState] = {}
         self.books: dict[str, Book] = {}
@@ -108,6 +133,11 @@ class Engine:
         k = ev["k"]
         if k == "spot":
             a = self.assets.get(ev["asset"])
+            key = (ev["asset"], ev["src"])
+            if a is not None and t - self._last_spot.get(key, -1e18) < self.spot_gap:
+                a = None
+            elif a is not None:
+                self._last_spot[key] = t
             if a is not None:
                 a.update(t, ev["src"], float(ev["px"]), float(self.lim.max_spot_age_s))
                 for ms in list(self.mkts.values()):
@@ -124,11 +154,15 @@ class Engine:
         elif k == "book":
             b = self.books.setdefault(ev["token"], Book())
             b.snapshot(ev["bids"], ev["asks"], t)
+            if self.book_span:
+                b.trim(self.book_span)
             await self._eval_token(ev["token"], t)
         elif k == "pc":
             b = self.books.setdefault(ev["token"], Book())
             for side, px, sz in ev["changes"]:
                 b.change(side, px, sz, t)
+            if self.book_span:
+                b.trim(self.book_span)
             await self._eval_token(ev["token"], t)
         elif k == "strike":
             ms = self.mkts.get(ev["slug"])

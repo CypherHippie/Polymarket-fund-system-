@@ -24,22 +24,33 @@ async def _replay(cfg, data, out, bankroll=None):
 
 
 async def _pump(q, cfg, consumers, minutes):
+    from collections import Counter
+    log = logging.getLogger("pm.rate")
     deadline = time.time() + minutes * 60 if minutes else None
+    cnt, t_rep = Counter(), time.time()
     while deadline is None or time.time() < deadline:
         try:
             ev = await asyncio.wait_for(q.get(), timeout=1.0)
         except asyncio.TimeoutError:
-            continue
-        for c in consumers:
-            await c(ev)
+            ev = None
+        if ev is not None:
+            cnt[ev["k"] + (":" + ev["src"] if ev["k"] == "spot" else "")] += 1
+            for c in consumers:
+                await c(ev)
+        if time.time() - t_rep >= 60:
+            dt_ = time.time() - t_rep
+            log.info("events/s %s | queue %d", {k: round(v / dt_, 1) for k, v in sorted(cnt.items())}, q.qsize())
+            cnt, t_rep = Counter(), time.time()
 
 
 def _feeds(cfg, q, tokens):
     from . import feeds
+    rec = cfg.get("record", {})
+    thr = feeds.Throttle(rec.get("spot_ms", 0))
     return [asyncio.create_task(x) for x in (
-        feeds.run_coinbase(q), feeds.run_binance(q),
+        feeds.run_coinbase(q, thr), feeds.run_binance(q, thr),
         feeds.run_discovery(q, cfg["live"]["gamma_url"], cfg["assets"]["list"], tokens),
-        feeds.run_pm_ws(q, tokens))]
+        feeds.run_pm_ws(q, tokens, span=rec.get("book_span") or None))]
 
 
 async def _run_stream(cfg, consumers, minutes):
@@ -55,10 +66,13 @@ async def _run_stream(cfg, consumers, minutes):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="pm", description="claude-fund-pm: Polymarket quick-market research/paper/live")
     ap.add_argument("--config", default="config/fund.toml")
+    ap.add_argument("--log", default=None, help="also write logs to this file (send it when reporting feed problems)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("discover", help="fetch current 5m markets from Gamma and print the parsed result")
     a = sub.add_parser("record", help="record spot + Polymarket events to JSONL"); a.add_argument("--data", default="data"); a.add_argument("--minutes", type=float, default=0)
     a = sub.add_parser("synth", help="write a synthetic world"); a.add_argument("--data", default="data-synth"); a.add_argument("--hours", type=float, default=6); a.add_argument("--lag", type=int, default=8); a.add_argument("--seed", type=int, default=1)
+    a = sub.add_parser("stats", help="event counts by kind/source and bytes on disk"); a.add_argument("--data", default="data"); a.add_argument("--limit", type=int, default=0)
+    a = sub.add_parser("compress", help="gzip existing plain events-*.jsonl files (verified before the original is removed)"); a.add_argument("--data", default="data")
     a = sub.add_parser("replay", help="deterministic replay of recorded events"); a.add_argument("--data", default="data"); a.add_argument("--out", required=True)
     a = sub.add_parser("paper", help="live feeds -> simulated fills (no keys needed)"); a.add_argument("--out", required=True); a.add_argument("--record", default=None); a.add_argument("--minutes", type=float, default=0)
     a = sub.add_parser("gates", help="evaluate the eight gates on a run"); a.add_argument("--run", required=True); a.add_argument("--registry", default="state/registry.jsonl")
@@ -69,7 +83,8 @@ def main(argv=None):
     a = sub.add_parser("reconcile", help="one-off live reconcile against the venue"); a.add_argument("--out", default="state/live")
     sub.add_parser("kill"); sub.add_parser("unkill")
     args = ap.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    hs = [logging.StreamHandler()] + ([logging.FileHandler(args.log, encoding="utf-8")] if args.log else [])
+    logging.basicConfig(level=logging.INFO, handlers=hs, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     cfg = load_cfg(args.config)
     kill_path = "state/KILL"
 
@@ -89,18 +104,29 @@ def main(argv=None):
     elif args.cmd == "synth":
         from .synth import generate
         ev, _ = generate(seed=args.seed, hours=args.hours, lag_s=args.lag)
-        w = DayWriter(args.data)
+        w = DayWriter(args.data, compress=cfg.get('record', {}).get('gzip', False))
         for e in ev:
             w.write(e)
         w.close()
         print(f"wrote {len(ev)} events to {args.data}")
     elif args.cmd == "record":
-        w = DayWriter(args.data)
+        w = DayWriter(args.data, compress=cfg.get('record', {}).get('gzip', False))
         async def sink(ev): w.write(ev)
         try:
             asyncio.run(_run_stream(cfg, [sink], args.minutes))
         finally:
             w.close()
+    elif args.cmd == "stats":
+        from .recorder import stats
+        c, size = stats(args.data, args.limit or None)
+        tot = sum(c.values())
+        print(f"{tot} events{' (first %d)' % args.limit if args.limit else ''}, {size/1e6:.1f} MB on disk")
+        for (k, src), n in c.most_common():
+            print(f"  {k + (':' + src if src else ''):12s} {n:>10d}  {100*n/max(tot,1):5.1f}%")
+    elif args.cmd == "compress":
+        from .recorder import compress_dir
+        for name, n, before, after in compress_dir(args.data):
+            print(f"{name}: {n} lines {before/1e6:.1f} MB -> {after/1e6:.1f} MB")
     elif args.cmd == "replay":
         _print_report(asyncio.run(_replay(cfg, args.data, args.out)))
     elif args.cmd == "paper":
@@ -108,7 +134,7 @@ def main(argv=None):
         eng = Engine(cfg, ex, args.out, mode="paper", kill_path=kill_path)
         cons = [eng.on_event]
         if args.record:
-            w = DayWriter(args.record)
+            w = DayWriter(args.record, compress=cfg.get('record', {}).get('gzip', False))
             async def rec(ev): w.write(ev)
             cons.insert(0, rec)
         try:
@@ -149,7 +175,7 @@ def main(argv=None):
             print(f"preflight ok, pUSD {bal:.2f}, cap {cfg['live']['cap_usd']}")
             cons = [s.on_event]
             if args.record:
-                w = DayWriter(args.record)
+                w = DayWriter(args.record, compress=cfg.get('record', {}).get('gzip', False))
                 async def rec(ev): w.write(ev)
                 cons.insert(0, rec)
             try:

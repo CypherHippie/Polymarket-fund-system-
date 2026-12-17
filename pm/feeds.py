@@ -99,22 +99,42 @@ def parse_gamma_resolution(o):
 
 
 # ------------------------------------------------------------------ CLOB market websocket
-def parse_pm_ws(msg, t):
+def _near(levels, side, span):
+    """Keep levels within `span` of the touch. levels: list of [price, size]; side 'bid' or 'ask'."""
+    if not levels or not span:
+        return levels
+    best = max(p for p, _ in levels) if side == "bid" else min(p for p, _ in levels)
+    return [lv for lv in levels if abs(lv[0] - best) <= span + 1e-9]
+
+
+def parse_pm_ws(msg, t, span=None):
+    """Frames -> engine events. With `span`, book levels farther than span from the touch are not stored
+    (the engine trims identically, so replay stays consistent)."""
     out = []
     for m in (msg if isinstance(msg, list) else [msg]):
+        if not isinstance(m, dict):
+            continue
         et = m.get("event_type")
         if et == "book":
             try:
+                bids = [[float(x["price"]), float(x["size"])] for x in m["bids"]]
+                asks = [[float(x["price"]), float(x["size"])] for x in m["asks"]]
                 out.append({"k": "book", "t": t, "token": str(m["asset_id"]),
-                            "bids": [[float(x["price"]), float(x["size"])] for x in m["bids"]],
-                            "asks": [[float(x["price"]), float(x["size"])] for x in m["asks"]]})
+                            "bids": _near(bids, "bid", span), "asks": _near(asks, "ask", span)})
             except (KeyError, TypeError, ValueError) as e:
                 raise SchemaError(f"book frame: {e}: {str(m)[:200]}")
         elif et == "price_change":
             by = {}
             for c in m.get("price_changes", []):
                 try:
-                    by.setdefault(str(c["asset_id"]), []).append([c["side"], float(c["price"]), float(c["size"])])
+                    px, sz, side = float(c["price"]), float(c["size"]), c["side"]
+                    if span:
+                        bb, ba = c.get("best_bid"), c.get("best_ask")
+                        if side.upper() in ("BUY", "BID") and bb not in (None, "") and px < float(bb) - span - 1e-9:
+                            continue
+                        if side.upper() in ("SELL", "ASK") and ba not in (None, "") and px > float(ba) + span + 1e-9:
+                            continue
+                    by.setdefault(str(c["asset_id"]), []).append([side, px, sz])
                 except (KeyError, TypeError, ValueError) as e:
                     raise SchemaError(f"price_change frame: {e}: {str(c)[:200]}")
             for tok, ch in by.items():
@@ -122,35 +142,76 @@ def parse_pm_ws(msg, t):
     return out
 
 
+def decode_ws(raw):
+    """-> ("json", obj) | ("text", str) | None. Never raises: non-JSON server notices must not drop the connection."""
+    if isinstance(raw, (bytes, bytearray)):
+        raw = bytes(raw).decode("utf-8", "replace")
+    s = (raw or "").strip()
+    if not s or s.upper() == "PONG":
+        return None
+    if s[0] not in "[{":
+        return ("text", s)
+    try:
+        return ("json", json.loads(s))
+    except json.JSONDecodeError:
+        return ("text", s)
+
+
+class Throttle:
+    """At most one event per key per `ms` milliseconds."""
+
+    def __init__(self, ms):
+        self.gap, self.last = float(ms) / 1000.0, {}
+
+    def ok(self, key, t):
+        if t - self.last.get(key, -1e18) >= self.gap:
+            self.last[key] = t
+            return True
+        return False
+
+
 # ------------------------------------------------------------------ runners (untested vs real services)
-async def run_coinbase(q):
+MAX_MSG = 32 * 1024 * 1024        # websockets' default is 1 MiB; a multi-market book frame can exceed it (close code 1009)
+
+
+def _why(e):
+    return f"{type(e).__name__}: {e}"
+
+
+async def run_coinbase(q, throttle=None):
     import websockets
+    back = 2.0
     while True:
         try:
-            async with websockets.connect("wss://ws-feed.exchange.coinbase.com", ping_interval=20) as ws:
+            async with websockets.connect("wss://ws-feed.exchange.coinbase.com", ping_interval=20, max_size=MAX_MSG) as ws:
                 await ws.send(json.dumps({"type": "subscribe", "product_ids": list(CB_PRODUCTS), "channels": ["ticker"]}))
                 async for raw in ws:
+                    back = 2.0
                     ev = parse_coinbase(json.loads(raw), time.time())
-                    if ev:
+                    if ev and (throttle is None or throttle.ok((ev["asset"], "cb"), ev["t"])):
                         q.put_nowait(ev)
         except Exception as e:                      # noqa: BLE001 - reconnect on anything
-            log.warning("coinbase feed: %r; reconnecting", e)
-            await asyncio.sleep(2)
+            log.warning("coinbase feed: %s; reconnecting in %.0fs", _why(e), back)
+            await asyncio.sleep(back)
+            back = min(back * 2, 30.0)
 
 
-async def run_binance(q):
+async def run_binance(q, throttle=None):
     import websockets
     url = "wss://stream.binance.com:9443/stream?streams=" + "/".join(s.lower() + "@bookTicker" for s in BN_SYMBOLS)
+    back = 2.0
     while True:
         try:
-            async with websockets.connect(url, ping_interval=20) as ws:
+            async with websockets.connect(url, ping_interval=20, max_size=MAX_MSG) as ws:
                 async for raw in ws:
+                    back = 2.0
                     ev = parse_binance(json.loads(raw), time.time())
-                    if ev:
+                    if ev and (throttle is None or throttle.ok((ev["asset"], "bn"), ev["t"])):
                         q.put_nowait(ev)
         except Exception as e:                      # noqa: BLE001
-            log.warning("binance feed: %r; reconnecting", e)
-            await asyncio.sleep(2)
+            log.warning("binance feed: %s; reconnecting in %.0fs", _why(e), back)
+            await asyncio.sleep(back)
+            back = min(back * 2, 30.0)
 
 
 async def run_discovery(q, gamma_url, assets, token_set, lookahead=2):
@@ -177,7 +238,7 @@ async def run_discovery(q, gamma_url, assets, token_set, lookahead=2):
                         seen.add(slug)
                         continue
                     except Exception as e:           # noqa: BLE001
-                        log.warning("gamma %s: %r", slug, e)
+                        log.warning("gamma %s: %s", slug, _why(e))
                         continue
                     seen.add(slug)
                     token_set.update(m.tokens.values())
@@ -199,17 +260,20 @@ async def run_discovery(q, gamma_url, assets, token_set, lookahead=2):
             await asyncio.sleep(5)
 
 
-async def run_pm_ws(q, token_set, url="wss://ws-subscriptions-clob.polymarket.com/ws/market"):
-    """Reconnects with the full token set whenever it changes (avoids guessing dynamic-subscribe syntax)."""
+async def run_pm_ws(q, token_set, url="wss://ws-subscriptions-clob.polymarket.com/ws/market", span=None):
+    """Reconnects with the full token set whenever it changes (avoids guessing dynamic-subscribe syntax).
+    Non-JSON text frames (server notices) are logged once and skipped; they never drop the connection."""
     import websockets
+    back, noticed = 2.0, set()
     while True:
         toks = set(token_set)
         if not toks:
             await asyncio.sleep(1)
             continue
         try:
-            async with websockets.connect(url, ping_interval=None) as ws:
+            async with websockets.connect(url, ping_interval=None, max_size=MAX_MSG) as ws:
                 await ws.send(json.dumps({"assets_ids": sorted(toks), "type": "market"}))
+                log.info("pm ws subscribed to %d tokens", len(toks))
                 last_ping = time.time()
                 while set(token_set) == toks:
                     try:
@@ -218,13 +282,23 @@ async def run_pm_ws(q, token_set, url="wss://ws-subscriptions-clob.polymarket.co
                         raw = None
                     if time.time() - last_ping > 9:
                         await ws.send("PING"); last_ping = time.time()
-                    if not raw or raw == "PONG":
+                    d = decode_ws(raw) if raw is not None else None
+                    if d is None:
                         continue
-                    for ev in parse_pm_ws(json.loads(raw), time.time()):
+                    back = 2.0
+                    kind, obj = d
+                    if kind == "text":
+                        if obj[:80] not in noticed and len(noticed) < 20:
+                            noticed.add(obj[:80])
+                            log.warning("pm ws text frame (ignored): %r", obj[:200])
+                        continue
+                    for ev in parse_pm_ws(obj, time.time(), span):
                         q.put_nowait(ev)
+                log.info("pm ws: token set changed, resubscribing")
         except SchemaError as e:
             log.error("SCHEMA ws: %s", e)
             await asyncio.sleep(1)
         except Exception as e:                       # noqa: BLE001
-            log.warning("pm ws: %r; reconnecting", e)
-            await asyncio.sleep(2)
+            log.warning("pm ws: %s; reconnecting in %.0fs", _why(e), back)
+            await asyncio.sleep(back)
+            back = min(back * 2, 30.0)

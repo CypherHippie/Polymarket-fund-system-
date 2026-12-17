@@ -29,7 +29,7 @@ async def feed(world, eng):
 
 async def main():
     # 1. recorder -> disk -> deterministic replay equals streaming replay
-    w = World(seed=5, hours=2, lag_s=8); wr = DayWriter(f"{tmp}/data")
+    w = World(seed=5, hours=2, lag_s=8); wr = DayWriter(f"{tmp}/data", compress=True)
     for e in w.events(): wr.write(e)
     wr.close()
     a = Engine(CFG, SimExchange(500, 150), f"{tmp}/r_disk")

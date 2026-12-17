@@ -32,6 +32,11 @@ max_spot_age_s = 3.0
 max_book_age_s = 5.0
 min_spot_sources = 1
 
+[record]
+spot_ms = 250               # keep at most one tick per (asset, source) per this many ms (engine samples at 250 ms anyway)
+book_span = 0.10            # keep only book levels within this price distance of the touch
+gzip = true                 # write events-YYYY-MM-DD.jsonl.gz (reader accepts both)
+
 [sim]
 bankroll_usd = 500.0
 latency_ms = 150            # decision -> venue; added to the venue taker delay
