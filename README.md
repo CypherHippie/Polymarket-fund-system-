@@ -134,6 +134,3 @@ Driftless Gaussian (no jumps, no volatility clustering beyond an EWMA); proxy sp
 Chainlink; strike estimated from the same proxy (override with a `strike` event if you source the official value);
 book-walk fills ignore queue/market impact; one asset's trades are not independent of the other's (BTC/ETH correlated).
 
-## Layout
-`pm/` engine, model, strategy, risk, exchange, feeds, recorder, gates, approval, live, post, synth, cli · `config/fund.toml` ·
-`tests/` · `scripts/e2e.py`, `scripts/sign_approval.py` ·· `schedule.cron`.
