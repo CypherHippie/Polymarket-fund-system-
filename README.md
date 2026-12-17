@@ -1,4 +1,4 @@
-# claude-fund-pm — Polymarket 5-minute BTC/ETH Up/Down
+# Polymarket-FundSystem — Polymarket 5-minute BTC/ETH Up/Down
 
 Research → paper → gated live → post-trade for the **spot-vs-Polymarket lag** idea on the international
 polymarket.com 5-minute "Bitcoin/Ethereum Up or Down" markets. Same architecture as the one-person-fund paper
@@ -136,4 +136,4 @@ book-walk fills ignore queue/market impact; one asset's trades are not independe
 
 ## Layout
 `pm/` engine, model, strategy, risk, exchange, feeds, recorder, gates, approval, live, post, synth, cli · `config/fund.toml` ·
-`tests/` · `scripts/e2e.py`, `scripts/sign_approval.py` · `.claude/` agents, skill, PreToolUse guard hook · `CLAUDE.md` · `schedule.cron`.
+`tests/` · `scripts/e2e.py`, `scripts/sign_approval.py` ·· `schedule.cron`.
