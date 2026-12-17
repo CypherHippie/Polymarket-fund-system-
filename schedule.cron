@@ -1,0 +1,9 @@
+# Documentation only: nothing here is installed. Adapt paths, install with `crontab schedule.cron` on YOUR machine.
+# Recorder should run continuously under tmux/systemd:  python -m pm record --data data
+# Paper trading (continuous):                            python -m pm paper --out runs/paper-$(date +\%F) --record data
+# 02:10 UTC daily: replay everything recorded so far and evaluate gates (each distinct config hash counts toward N)
+10 2 * * *  cd /opt/claude-fund-pm && . .venv/bin/activate && python -m pm replay --data data --out runs/nightly && python -m pm gates --run runs/nightly >> runs/nightly.log 2>&1
+# Hourly post-trade report for the live ledger
+5 * * * *   cd /opt/claude-fund-pm && . .venv/bin/activate && python -m pm report --out state/live --csv state/live/trades.csv >> state/report.log 2>&1
+# Every 10 min: live reconcile against the venue (needs POLY_* env in the cron environment; trips KILL on mismatch)
+*/10 * * * * cd /opt/claude-fund-pm && . .venv/bin/activate && python -m pm reconcile --out state/live >> state/reconcile.log 2>&1

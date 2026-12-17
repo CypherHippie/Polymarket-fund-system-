@@ -1,0 +1,49 @@
+# claude-fund-pm configuration. Hash of [assets]+[model]+[strategy]+[risk] identifies a "trial" (journal N).
+[assets]
+list = ["btc", "eth"]
+
+[model]
+twap_window_s = 60          # strike and settlement are 60s TWAPs (verify against the current market rules)
+vol_halflife_s = 300
+vol_warmup = 60
+vol_mult = 1.0              # >1 makes the model underconfident and BUYS LONGSHOTS (see README, synthetic result)
+basis_bps = 1.0             # proxy-vs-Chainlink error, quadrature; MEASURE it with `pm gates` basis gate
+
+[strategy]
+min_edge = 0.03             # per-share edge after fee and margin
+margin = 0.005
+skip_open_s = 20            # no entries in the first seconds after open
+min_secs_to_close = 15
+min_entry_px = 0.10         # no longshots / near-certainties: tail probabilities are where the model is least reliable
+max_entry_px = 0.90
+slip_ticks = 2              # limit = ask + slip_ticks * tick (never above break-even for min_edge)
+kelly_frac = 0.10
+eval_interval_ms = 250
+
+[risk]
+max_stake_usd = 25.0
+max_open_exposure_usd = 75.0
+max_daily_loss_usd = 50.0
+max_daily_stake_usd = 400.0
+max_trades_per_market = 1
+max_spread = 0.06
+min_depth_shares = 10
+max_spot_age_s = 3.0
+max_book_age_s = 5.0
+min_spot_sources = 1
+
+[sim]
+bankroll_usd = 500.0
+latency_ms = 150            # decision -> venue; added to the venue taker delay
+stress_slip_ticks = 1       # gate stress: +1 tick and 2x fees
+
+[live]
+cap_usd = 100.0             # wallet must not hold more than cap*1.05 pUSD at start
+fee_tolerance_usd = 0.50    # reconcile tolerance
+auto_redeem = false         # false: you redeem in the UI and record it with `pm payout`; true: untested redeem path
+geoblock_url = "https://polymarket.com/api/geoblock"
+gamma_url = "https://gamma-api.polymarket.com"
+
+[demote]
+max_drawdown_usd = 60.0     # realized drawdown from peak -> KILL
+max_consecutive_losses = 12

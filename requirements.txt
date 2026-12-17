@@ -1,0 +1,8 @@
+aiohttp==3.14.5
+eth-account==0.13.7
+hypothesis==6.177.0
+numpy==2.5.5
+polymarket-client==0.24.0
+pytest==9.2.0
+scipy==1.18.1
+websockets==15.0.1
